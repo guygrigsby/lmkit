@@ -53,3 +53,14 @@ def test_softcapping_is_applied_when_the_config_has_it():
     logits = m(input_ids=ids).logits[:, :-1].float()
     ref = F.cross_entropy((0.5 * torch.tanh(logits / 0.5)).reshape(-1, 64), ids[:, 1:].reshape(-1))
     assert torch.allclose(capped, ref, atol=1e-5) and abs(capped.item() - plain) > 1e-4
+
+
+def test_compiling_layers_does_not_change_parameter_names(tmp_path):
+    """torch.compile wrapping a layer renames its parameters (`_orig_mod`), which made adapters saved
+    from a compiled run unloadable into a plain model."""
+    make_model(64).save_pretrained(tmp_path / "m")
+    kw = dict(model=str(tmp_path / "m"), data="d", out_dir="o", dtype="float32", adapter_dtype="float32", rank=4,
+              target_modules=("q_proj",), grad_ckpt=False)
+    plain, _ = M.build(TrainConfig(**kw), torch.device("cpu"))
+    compiled, _ = M.build(TrainConfig(**kw, compile=True), torch.device("cpu"))
+    assert list(plain.state_dict()) == list(compiled.state_dict())

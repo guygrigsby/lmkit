@@ -47,9 +47,8 @@ def build(cfg: TrainConfig, device: torch.device):
     for p in params:
         p.data = p.data.to(DTYPES[cfg.adapter_dtype])
     if cfg.compile:
-        layers = decoder_layers(model.get_base_model())
-        for i, layer in enumerate(layers):
-            layers[i] = torch.compile(layer)
+        for layer in decoder_layers(model.get_base_model()):
+            layer.compile()  # in place: replacing the layer with torch.compile(layer) renames its parameters
     return model, params
 
 
