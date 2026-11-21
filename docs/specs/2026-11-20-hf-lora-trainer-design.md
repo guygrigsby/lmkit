@@ -1,0 +1,88 @@
+# HF LoRA trainer
+
+A trainer for LoRA on Hugging Face causal LMs, first target Gemma 4 12B. It replaces
+`examples/gemma_cpt/probe.py`, which measures speed on random tokens and learns nothing. One
+trainer serves two jobs in the ML insurance loop (training repo, ADR 0002): continued
+pretraining of the base on text shards, and the identity SFT on the transplanted model.
+Existing `pretrain.py` and `sft.py` train from-scratch ChatML models and stay as they are.
+
+## Scope
+
+In: LoRA training on one or many GPUs through `lmkit.distributed`, two data sources, resume,
+adapter-only checkpoints, the transplant (apply a trained adapter to a different checkpoint),
+a loss-descent check. Out: full fine-tuning, QLoRA, FSDP, evals (they live in `lmkit.eval`),
+choosing hyperparameters.
+
+## Pieces
+
+| piece | role |
+|---|---|
+| `lmkit/hf_lora/config.py` | `TrainConfig`, a frozen value object: model path, data, seq length, batch per rank, accumulation, rank, alpha, lr, schedule, steps, seed, attention route, checkpoint cadence. Validates at construction. |
+| `lmkit/hf_lora/data.py` | the two data sources behind one `Batches` iterator, see below |
+| `lmkit/hf_lora/attention.py` | the "fast" attention route from the probe: head_dim up to 256 on torch flash or flash-attn windowed, head_dim 512 on sdpa. Registered once; selectable by name |
+| `lmkit/hf_lora/model.py` | load model, wrap in peft with bf16 adapters, per-layer `torch.compile`, gradient checkpointing, chunked checkpointed loss that never materializes full-vocab logits |
+| `lmkit/hf_lora/loop.py` | step loop: accumulate, sync grads, clip, step, log, checkpoint, descent check |
+| `lmkit/hf_lora/checkpoint.py` | adapter-only checkpoints with optimizer, step, RNG and data position; atomic write; resume |
+| `lmkit/hf_lora/transplant.py` | load a target checkpoint, apply an adapter, write merged weights |
+| `lmkit/hf_lora/__main__.py` | `python -m lmkit.hf_lora train|transplant` reading a TOML config, so a cloud job is one shell command |
+
+## Data
+
+Both sources yield `(input_ids, labels)` blocks of the configured length, with `-100` on
+positions that are not trained.
+
+- Text shards (CPT): flat token files of `uint32` with a `meta.json` (vocab size, document
+  separator id, token count). `uint32` because Gemma's vocabulary is 262,144; the existing
+  `uint16` shards cannot hold it. Documents are concatenated with the separator and cut into
+  blocks. Labels are the inputs shifted by one, nothing masked.
+- Chat records (SFT): JSONL of `{"messages": [...]}` rendered with the model tokenizer's own chat
+  template. The loss mask covers assistant content and the closing turn marker only. Records
+  are packed into blocks without crossing a record boundary and the remainder is padded and
+  masked. The mask is derived by rendering the conversation prefix by prefix and diffing token
+  counts, so it follows whatever template the model ships.
+
+Order is a seeded permutation of blocks. The position in that permutation is part of the
+checkpoint, so a resumed run sees exactly the blocks the interrupted run would have. Ranks
+take interleaved slices of the same permutation.
+
+## Loss-descent check
+
+bf16 adapters can fail to learn without any error. After the first `check_steps` optimizer
+steps the loop compares mean loss over the last window to the first and stops the run with a
+non-zero exit when it did not fall by at least `min_drop`. The default is on, and the stop
+leaves the checkpoint so the log can be read.
+
+## Checkpoints and resume
+
+Written every `save_every` steps and at the end: adapter weights (safetensors), optimizer
+state, step, RNG states and the data position, to a temp directory then renamed so an
+interrupted write never leaves a half checkpoint. `train` with an existing run directory
+resumes from the newest complete checkpoint and is a no-op if the run finished. A resumed run
+must produce the same adapter as an uninterrupted one at equal steps; a test checks it.
+
+## Transplant
+
+`transplant --adapter A --target T --out O` loads `T` (the instruct checkpoint), applies
+adapter `A` (trained on the base) and writes merged weights. Both checkpoints must share
+architecture and tensor shapes, checked before any weight is touched. The result is
+`instruct + delta`, the ADR 0001 transplant.
+
+## Outputs
+
+`metrics.jsonl` (step, loss, tokens per second, peak memory, learning rate), the checkpoints,
+and the final adapter. Under `lmkit.cloudjob` the run directory is `$LMKIT_OUT_DIR`.
+
+## Tests
+
+On CPU with a tiny random Llama config, no downloads: masks cover assistant tokens only and
+survive a template with a system turn; blocks never cross records; resume equals
+uninterrupted; the descent check stops a run with a zero learning rate; transplant refuses a
+shape mismatch and, for a zero adapter, returns the target unchanged; the chunked loss equals
+the full-logits loss. A GPU smoke run on Gemma 4 12B is a separate manual job, not CI.
+
+## Open
+
+- Gemma 4's chat template and thinking markers are checked when the tokenizer is first
+  loaded, since the training-format must match what llama.cpp renders at serve time.
+- Whether the SFT stage trains the same LoRA targets (attention and MLP projections) as CPT, or
+  a smaller set. Default: the same, at a lower rank.
