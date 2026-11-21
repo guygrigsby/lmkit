@@ -1,0 +1,136 @@
+"""Training blocks for LoRA: text shards (continued pretraining) and chat records (SFT).
+
+Both sources hold fixed-length blocks of `(input_ids, labels)` with -100 on untrained positions;
+`Batches` hands them out in a seeded order that is a pure function of the micro-step index, so a
+resumed run sees exactly the blocks an uninterrupted one would.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+IGNORE = -100
+
+
+class TokenShards:
+    """`tokens.bin` (uint32) plus `meta.json` {"vocab_size", "sep_id", "n_tokens"}, cut into blocks."""
+
+    def __init__(self, directory: str | Path, seq_len: int):
+        d = Path(directory)
+        self.meta = json.load(open(d / "meta.json"))
+        self.tokens = np.memmap(d / "tokens.bin", dtype=np.uint32, mode="r")
+        if len(self.tokens) != self.meta["n_tokens"]:
+            raise ValueError(f"tokens.bin has {len(self.tokens)} tokens, meta.json says {self.meta['n_tokens']}")
+        self.seq_len = seq_len
+        self.n = len(self.tokens) // seq_len
+        if self.n == 0:
+            raise ValueError("fewer tokens than one block")
+
+    def __len__(self) -> int:
+        return self.n
+
+    def block(self, i: int):
+        ids = self.tokens[i * self.seq_len:(i + 1) * self.seq_len].astype(np.int64)
+        return ids, ids.copy()
+
+
+def write_token_shards(directory: str | Path, docs, sep_id: int, vocab_size: int) -> int:
+    """Concatenate token-id lists, each followed by `sep_id`, into tokens.bin; returns the count."""
+    d = Path(directory)
+    d.mkdir(parents=True, exist_ok=True)
+    n = 0
+    with open(d / "tokens.bin", "wb") as f:
+        for doc in docs:
+            arr = np.asarray(list(doc) + [sep_id], dtype=np.uint32)
+            f.write(arr.tobytes())
+            n += len(arr)
+    json.dump({"vocab_size": vocab_size, "sep_id": sep_id, "n_tokens": n}, open(d / "meta.json", "w"))
+    return n
+
+
+def assistant_mask(messages: list[dict], tok) -> tuple[list[int], list[int]]:
+    """Token ids of one conversation under the tokenizer's own chat template, and a 0/1 mask that is
+    1 on assistant content and its closing turn marker. Found by rendering each prefix and diffing
+    token counts, so it follows whatever template the model ships."""
+    def enc(text):
+        return tok(text, add_special_tokens=False)["input_ids"]
+
+    full = enc(tok.apply_chat_template(messages, tokenize=False))
+    mask = [0] * len(full)
+    for i, m in enumerate(messages):
+        if m["role"] != "assistant":
+            continue
+        before = enc(tok.apply_chat_template(messages[:i], tokenize=False, add_generation_prompt=True))
+        through = enc(tok.apply_chat_template(messages[:i + 1], tokenize=False))
+        if full[:len(through)] != through or through[:len(before)] != before:
+            raise ValueError("chat template tokenizes a prefix differently from the whole conversation; "
+                             "cannot place the assistant span")
+        end = len(through)
+        while end > len(before) and tok.decode(full[end - 1:end]).strip() == "":
+            end -= 1  # the newline after the closing marker is not trained
+        mask[len(before):end] = [1] * (end - len(before))
+    return full, mask
+
+
+class ChatBlocks:
+    """Chat records packed greedily into blocks that never split a record. Records longer than the
+    block are dropped (counted in `.dropped`); the remainder of each block is padding, masked out."""
+
+    def __init__(self, path: str | Path, tok, seq_len: int, pad_id: int):
+        self.seq_len, self.pad_id, self.dropped = seq_len, pad_id, 0
+        self.blocks: list[tuple[list[int], list[int]]] = []
+        cur_ids: list[int] = []
+        cur_lab: list[int] = []
+        for line in open(path):
+            if not line.strip():
+                continue
+            ids, mask = assistant_mask(json.loads(line)["messages"], tok)
+            if len(ids) > seq_len or not any(mask):
+                self.dropped += 1
+                continue
+            if len(cur_ids) + len(ids) > seq_len:
+                self._flush(cur_ids, cur_lab)
+                cur_ids, cur_lab = [], []
+            cur_ids += ids
+            cur_lab += [t if m else IGNORE for t, m in zip(ids, mask)]
+        if cur_ids:
+            self._flush(cur_ids, cur_lab)
+        if not self.blocks:
+            raise ValueError("no usable chat records")
+
+    def _flush(self, ids, lab):
+        pad = self.seq_len - len(ids)
+        self.blocks.append((ids + [self.pad_id] * pad, lab + [IGNORE] * pad))
+
+    def __len__(self) -> int:
+        return len(self.blocks)
+
+    def block(self, i: int):
+        ids, lab = self.blocks[i]
+        return np.asarray(ids, dtype=np.int64), np.asarray(lab, dtype=np.int64)
+
+
+class Batches:
+    """`get(n)` is the micro-batch for micro step n on this rank: a pure function of
+    (source, seed, world, rank, batch_size, n). Ranks take interleaved slices of one shuffled order,
+    reshuffled every epoch."""
+
+    def __init__(self, source, seed: int, world: int = 1, rank: int = 0, batch_size: int = 1):
+        self.source, self.seed, self.world, self.rank, self.bs = source, seed, world, rank, batch_size
+        self._perm: dict[int, np.ndarray] = {}
+
+    def _order(self, epoch: int) -> np.ndarray:
+        if epoch not in self._perm:
+            self._perm = {epoch: np.random.default_rng([self.seed, epoch]).permutation(len(self.source))}
+        return self._perm[epoch]
+
+    def index(self, n: int, b: int) -> int:
+        g = (n * self.world + self.rank) * self.bs + b
+        return int(self._order(g // len(self.source))[g % len(self.source)])
+
+    def get(self, n: int):
+        rows = [self.source.block(self.index(n, b)) for b in range(self.bs)]
+        return (torch.from_numpy(np.stack([r[0] for r in rows])), torch.from_numpy(np.stack([r[1] for r in rows])))

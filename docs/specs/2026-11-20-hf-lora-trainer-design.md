@@ -47,17 +47,22 @@ take interleaved slices of the same permutation.
 
 ## Loss-descent check
 
-bf16 adapters can fail to learn without any error. After the first `check_steps` optimizer
-steps the loop compares mean loss over the last window to the first and stops the run with a
-non-zero exit when it did not fall by at least `min_drop`. The default is on, and the stop
-leaves the checkpoint so the log can be read.
+bf16 adapters can fail to learn without any error. The loss on one fixed batch (the first block
+of the run's order) is measured before training and again at step `check_steps`; the run stops
+with exit code 3 unless it fell by at least `min_drop` (relative, default 0.1 percent). A fixed
+batch means data noise cannot hide or fake learning, which a comparison of running means did not
+manage: it passed a run with a learning rate of 1e-12. The check is on by default, skipped on
+resume, and the stop leaves a checkpoint so the log can be read.
 
 ## Checkpoints and resume
 
 Written every `save_every` steps and at the end: adapter weights (safetensors), optimizer
 state, step, RNG states and the data position, to a temp directory then renamed so an
 interrupted write never leaves a half checkpoint. `train` with an existing run directory
-resumes from the newest complete checkpoint and is a no-op if the run finished. A resumed run
+resumes from the newest complete checkpoint and is a no-op if the run finished. The adapter's
+random initialisation is seeded from `seed`, so an uninterrupted run and a resumed one start
+from the same adapter. The learning-rate schedule depends on `max_steps` (the last step runs at
+`min_lr`), so a resume must keep `max_steps` unchanged. A resumed run
 must produce the same adapter as an uninterrupted one at equal steps; a test checks it.
 
 ## Transplant
