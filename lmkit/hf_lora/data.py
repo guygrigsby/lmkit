@@ -52,27 +52,31 @@ def write_token_shards(directory: str | Path, docs, sep_id: int, vocab_size: int
 
 
 def assistant_mask(messages: list[dict], tok) -> tuple[list[int], list[int]]:
-    """Token ids of one conversation under the tokenizer's own chat template, and a 0/1 mask that is
-    1 on assistant content and its closing turn marker. Found by rendering each prefix and diffing
-    token counts, so it follows whatever template the model ships."""
+    """Token ids of one conversation and a 0/1 mask that is 1 on the final assistant turn's content
+    and its closing turn marker. The sequence is the *generation prompt* for everything before that
+    turn, followed by the answer, so the model trains on exactly what it sees when served. This
+    matters for Gemma 4, whose generation prompt ends with an empty thinking channel that a rendered
+    history leaves out. The closing marker is whatever the template writes after the content. Earlier
+    assistant turns are context, not trained."""
+    if messages[-1]["role"] != "assistant":
+        raise ValueError("the last message must be the assistant turn to train on")
+
     def enc(text):
         return tok(text, add_special_tokens=False)["input_ids"]
 
-    full = enc(tok.apply_chat_template(messages, tokenize=False))
-    mask = [0] * len(full)
-    for i, m in enumerate(messages):
-        if m["role"] != "assistant":
-            continue
-        before = enc(tok.apply_chat_template(messages[:i], tokenize=False, add_generation_prompt=True))
-        through = enc(tok.apply_chat_template(messages[:i + 1], tokenize=False))
-        if full[:len(through)] != through or through[:len(before)] != before:
-            raise ValueError("chat template tokenizes a prefix differently from the whole conversation; "
-                             "cannot place the assistant span")
-        end = len(through)
-        while end > len(before) and tok.decode(full[end - 1:end]).strip() == "":
-            end -= 1  # the newline after the closing marker is not trained
-        mask[len(before):end] = [1] * (end - len(before))
-    return full, mask
+    content = messages[-1]["content"]
+    full = tok.apply_chat_template(messages, tokenize=False)
+    at = full.rfind(content)
+    if at < 0:
+        raise ValueError("the chat template does not render the assistant content verbatim")
+    prompt = enc(tok.apply_chat_template(messages[:-1], tokenize=False, add_generation_prompt=True))
+    answer = enc(content + full[at + len(content):])
+    mask = [0] * len(prompt) + [1] * len(answer)
+    end = len(mask)
+    while end > len(prompt) and tok.decode((prompt + answer)[end - 1:end]).strip() == "":
+        mask[end - 1] = 0  # the newline after the closing marker is not trained
+        end -= 1
+    return prompt + answer, mask
 
 
 class ChatBlocks:
@@ -87,7 +91,11 @@ class ChatBlocks:
         for line in open(path):
             if not line.strip():
                 continue
-            ids, mask = assistant_mask(json.loads(line)["messages"], tok)
+            messages = json.loads(line)["messages"]
+            if messages[-1]["role"] != "assistant":
+                self.dropped += 1
+                continue
+            ids, mask = assistant_mask(messages, tok)
             if len(ids) > seq_len or not any(mask):
                 self.dropped += 1
                 continue

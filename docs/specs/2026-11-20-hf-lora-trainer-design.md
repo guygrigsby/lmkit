@@ -35,11 +35,15 @@ positions that are not trained.
   separator id, token count). `uint32` because Gemma's vocabulary is 262,144; the existing
   `uint16` shards cannot hold it. Documents are concatenated with the separator and cut into
   blocks. Labels are the inputs shifted by one, nothing masked.
-- Chat records (SFT): JSONL of `{"messages": [...]}` rendered with the model tokenizer's own chat
-  template. The loss mask covers assistant content and the closing turn marker only. Records
-  are packed into blocks without crossing a record boundary and the remainder is padded and
-  masked. The mask is derived by rendering the conversation prefix by prefix and diffing token
-  counts, so it follows whatever template the model ships.
+- Chat records (SFT): JSONL of `{"messages": [...]}` ending in an assistant turn, rendered with the
+  model tokenizer's own chat template. Each sequence is the generation prompt for everything
+  before the final assistant turn, then the answer and the template's closing marker; only the
+  answer and marker are trained, earlier turns including earlier assistant turns are context. This
+  is the form the model sees when served, which matters for Gemma 4: its generation prompt ends
+  with an empty thinking channel (`<|channel>thought\n<channel|>`) that a rendered history omits,
+  and a first version that trained on rendered histories failed on the real template for that
+  reason. Serving must therefore stay in non-thinking mode. Records are packed into blocks
+  without crossing a record boundary and the remainder is padded and masked.
 
 Order is a seeded permutation of blocks. The position in that permutation is part of the
 checkpoint, so a resumed run sees exactly the blocks the interrupted run would have. Ranks
@@ -87,7 +91,6 @@ the full-logits loss. A GPU smoke run on Gemma 4 12B is a separate manual job, n
 
 ## Open
 
-- Gemma 4's chat template and thinking markers are checked when the tokenizer is first
-  loaded, since the training-format must match what llama.cpp renders at serve time.
+- Training on thinking-mode traces: not supported, the identity data is non-thinking.
 - Whether the SFT stage trains the same LoRA targets (attention and MLP projections) as CPT, or
   a smaller set. Default: the same, at a lower rank.

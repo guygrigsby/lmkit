@@ -17,15 +17,30 @@ def trained_text(messages):
     return [tok.decode([t for t, m in zip(ids, mask) if m])][0], ids, mask
 
 
-def test_mask_covers_only_assistant_content_and_closing_marker_across_turns():
+def test_mask_covers_only_the_final_assistant_turn_and_its_closing_marker():
     text, ids, mask = trained_text(CONV)
-    assert text == "i am icon.<end_of_turn>aeryx labs<end_of_turn>"
-    assert sum(mask) < len(ids) and mask[0] == 0  # bos, system and user turns untrained
+    assert text == "aeryx labs<end_of_turn>"
+    assert sum(mask) < len(ids) and mask[0] == 0  # bos, system, user and earlier assistant turns untrained
 
 
-def test_mask_with_no_system_turn_and_trailing_user_turn():
-    text, _, _ = trained_text(CONV[1:3] + [{"role": "user", "content": "thanks"}])
-    assert text == "i am icon.<end_of_turn>"
+def test_sequence_is_the_generation_prompt_plus_the_answer_as_served():
+    ids, mask = data.assistant_mask(CONV[1:3], tok)
+    prompt = tok(tok.apply_chat_template(CONV[1:2], tokenize=False, add_generation_prompt=True),
+                 add_special_tokens=False)["input_ids"]
+    assert ids[:len(prompt)] == prompt and not any(mask[:len(prompt)])
+
+
+def test_a_template_that_adds_an_empty_thinking_channel_to_the_generation_prompt_is_followed():
+    t2 = make_tokenizer()
+    t2.chat_template = t2.chat_template.replace("{{ '<start_of_turn>model\n' }}",
+                                                "{{ '<start_of_turn>model\n<think>\n</think>' }}")
+    ids, mask = data.assistant_mask(CONV[1:3], t2)
+    assert "<think>" in t2.decode(ids) and "<think>" not in t2.decode([t for t, m in zip(ids, mask) if m])
+
+
+def test_a_conversation_that_does_not_end_in_an_assistant_turn_is_refused():
+    with pytest.raises(ValueError, match="last message"):
+        data.assistant_mask(CONV[:2], tok)
 
 
 def write_chat(path, convs):
