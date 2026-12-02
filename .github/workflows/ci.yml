@@ -27,7 +27,7 @@ jobs:
           python-version: '3.12'
       # CPU torch: the default Linux wheel is the multi-GB CUDA build we don't need.
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,hf]"
       - run: pytest tests/                                   # core + README drift guard
       - run: PYTHONPATH=. pytest examples/llama/test_smoke.py  # the example model, CPU
 
