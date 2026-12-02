@@ -54,6 +54,7 @@ def lora_config(cfg: TrainConfig) -> LoraConfig:
     `expert_rank`. Every path that puts an adapter on experts builds its config here, so the gradient-kernel
     guard is installed here."""
     targets = list(cfg.target_modules) if isinstance(cfg.target_modules, tuple) else cfg.target_modules
+    targets = targets or None  # no linear targets: expert adapters alone
     if not cfg.target_parameters:
         return LoraConfig(r=cfg.rank, lora_alpha=cfg.lora_alpha, lora_dropout=cfg.lora_dropout, task_type="CAUSAL_LM",
                           target_modules=targets)
@@ -81,9 +82,11 @@ def check_adapters(model, cfg: TrainConfig) -> None:
     every named expert parameter carries an adapter."""
     wrapped = {n.rsplit(".lora_", 1)[0] for n, p in model.named_parameters() if p.requires_grad and ".lora_" in n}
     linear = [n for n in wrapped if not n.endswith("experts") and not n.endswith("experts.base_layer")]
-    if not linear:
+    if cfg.target_modules and not linear:
         raise ValueError(f"target_modules {cfg.target_modules!r} matched no modules")
     adapted = expert_adapters(model)
+    if not wrapped:
+        raise ValueError("no target_modules and no target_parameters: nothing to train")
     missing = [p for p in cfg.target_parameters if not adapted.get(p.rsplit(".", 1)[-1])]
     if missing:
         raise ValueError(f"no adapter on expert parameters {missing}")

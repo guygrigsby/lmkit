@@ -116,3 +116,12 @@ def test_loss_does_not_build_a_generation_cache(tmp_path):
     M.loss(model, *batch())
     hook.remove()
     assert seen["cache"] is None
+
+
+def test_expert_adapters_alone_train_with_no_linear_targets(tmp_path):
+    path = tiny(tmp_path)
+    model, _ = M.build(config(path, target_modules=()), torch.device("cpu"))
+    trained = [n for n, p in model.named_parameters() if p.requires_grad]
+    assert trained and all("mlp.experts" in n for n in trained)
+    with pytest.raises(ValueError):
+        M.build(config(path, target_modules=(), target_parameters=()), torch.device("cpu"))
