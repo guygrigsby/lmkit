@@ -89,3 +89,19 @@ def test_chat_data_trains_on_assistant_tokens_only(world):
     p.write_text("".join(json.dumps({"messages": conv}) + "\n" for _ in range(40)))
     r = train(cfg(world, "chat", data=str(p), max_steps=10, seq_len=48))
     assert r["step"] == 10
+
+
+def test_a_masked_blocks_set_trains_and_its_loss_falls(world):
+    import numpy as np
+    d = world / "masked"
+    d.mkdir()
+    row = tok("the quick brown fox jumps over the lazy dog again and again")["input_ids"][:16]
+    row = row + [0] * (16 - len(row))
+    ids = np.tile(np.array(row, dtype=np.uint32), (8, 1))
+    mask = np.zeros_like(ids, dtype=np.uint8)
+    mask[:, 4:10] = 1  # only the middle of each block is the model's own
+    ids.tofile(d / "ids.bin"); mask.tofile(d / "mask.bin")
+    (d / "meta.json").write_text(json.dumps({"format": "masked-blocks-1", "seq_len": 16, "n_blocks": 8, "pad_id": 0}))
+    train(cfg(world, "masked-run", data=str(d)), tok=tok)
+    rows = [json.loads(line) for line in open(world / "masked-run" / "metrics.jsonl")]
+    assert rows[-1]["loss"] < rows[0]["loss"]
