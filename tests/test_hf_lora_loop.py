@@ -105,3 +105,10 @@ def test_a_masked_blocks_set_trains_and_its_loss_falls(world):
     train(cfg(world, "masked-run", data=str(d)), tok=tok)
     rows = [json.loads(line) for line in open(world / "masked-run" / "metrics.jsonl")]
     assert rows[-1]["loss"] < rows[0]["loss"]
+
+
+def test_run_info_records_what_was_trained_and_the_probe_loss_before_and_after(world):
+    train(cfg(world, "info", max_steps=12, check_steps=10))
+    info = json.load(open(world / "info" / "run_info.json"))
+    assert info["trainable_params"] > 0 and info["peft"] and info["transformers"] and info["device"] == "cpu"
+    assert info["probe_last"] < info["probe_first"] and info["probe_steps"] == 10

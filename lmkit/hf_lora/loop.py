@@ -28,6 +28,13 @@ def make_source(cfg: TrainConfig, tok=None):
     return ChatBlocks(p, tok, cfg.seq_len, tok.pad_token_id if tok.pad_token_id is not None else 0)
 
 
+def _info(run: Path, **facts) -> None:
+    """Facts about the run that are not a metric series, merged into run_info.json: what was trained and on what,
+    and the fixed-batch loss before and after the check steps."""
+    path = run / "run_info.json"
+    json.dump({**(json.load(open(path)) if path.exists() else {}), **facts}, open(path, "w"))
+
+
 def check_descent(first: float, last: float, cfg: TrainConfig) -> None:
     """`first` and `last` are the loss on the same fixed batch before training and at the check step,
     so data noise cannot hide or fake learning."""
@@ -62,6 +69,11 @@ def train(cfg: TrainConfig, *, tok=None, device: torch.device | None = None) -> 
             return M.loss(model, ids, labels, cfg.loss_chunk).item()
 
     probe0 = probe_loss() if cfg.check_steps and start == 0 else None
+    if d.is_main and start == 0:
+        import peft, transformers
+        _info(run, trainable_params=sum(p.numel() for p in params), torch=torch.__version__,
+              transformers=transformers.__version__, peft=peft.__version__,
+              device=torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu")
     log = open(run / "metrics.jsonl", "a") if d.is_main else None
     t0, tokens, last = time.time(), 0, float("nan")
     for step in range(start + 1, cfg.max_steps + 1):
@@ -95,8 +107,11 @@ def train(cfg: TrainConfig, *, tok=None, device: torch.device | None = None) -> 
                 checkpoint.save(model, opt, step, run)
             d.barrier()
         if cfg.check_steps and start == 0 and step == cfg.check_steps:
+            probe1 = probe_loss()
+            if d.is_main:
+                _info(run, probe_first=probe0, probe_last=probe1, probe_steps=cfg.check_steps)
             try:
-                check_descent(probe0, probe_loss(), cfg)
+                check_descent(probe0, probe1, cfg)
             except DescentError:
                 if d.is_main:
                     checkpoint.save(model, opt, step, run)  # keep the evidence
