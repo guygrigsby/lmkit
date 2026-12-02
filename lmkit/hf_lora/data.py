@@ -1,6 +1,7 @@
-"""Training blocks for LoRA: text shards (continued pretraining) and chat records (SFT).
+"""Training blocks for LoRA: text shards (continued pretraining), chat records (SFT) and blocks masked ahead of
+time (agent trajectories).
 
-Both sources hold fixed-length blocks of `(input_ids, labels)` with -100 on untrained positions;
+All sources hold fixed-length blocks of `(input_ids, labels)` with -100 on untrained positions;
 `Batches` hands them out in a seeded order that is a pure function of the micro-step index, so a
 resumed run sees exactly the blocks an uninterrupted one would.
 """
@@ -49,6 +50,32 @@ def write_token_shards(directory: str | Path, docs, sep_id: int, vocab_size: int
             n += len(arr)
     json.dump({"vocab_size": vocab_size, "sep_id": sep_id, "n_tokens": n}, open(d / "meta.json", "w"))
     return n
+
+
+class MaskedBlocks:
+    """Blocks rendered and masked ahead of time: `ids.bin` (uint32) and `mask.bin` (uint8, 1 where the token is
+    trained), both `n_blocks * seq_len`, with `meta.json` {"format", "seq_len", "n_blocks", "pad_id"}. For data
+    whose loss mask the trainer cannot derive from a chat record, such as an agent trajectory where the model's
+    own tokens and tool output alternate inside one turn."""
+    FORMAT = "masked-blocks-1"
+
+    def __init__(self, directory: str | Path, seq_len: int):
+        d = Path(directory)
+        self.meta = json.load(open(d / "meta.json"))
+        if self.meta.get("format") != self.FORMAT:
+            raise ValueError(f"{d}: format {self.meta.get('format')!r}, this reader knows {self.FORMAT!r}")
+        if self.meta["seq_len"] != seq_len:
+            raise ValueError(f"{d} was built for seq_len {self.meta['seq_len']}, the run asks for {seq_len}")
+        self.n = self.meta["n_blocks"]
+        self.ids = np.memmap(d / "ids.bin", dtype=np.uint32, mode="r", shape=(self.n, seq_len))
+        self.mask = np.memmap(d / "mask.bin", dtype=np.uint8, mode="r", shape=(self.n, seq_len))
+
+    def __len__(self) -> int:
+        return self.n
+
+    def block(self, i: int):
+        ids = self.ids[i].astype(np.int64)
+        return ids, np.where(self.mask[i] == 1, ids, IGNORE)
 
 
 def assistant_mask(messages: list[dict], tok) -> tuple[list[int], list[int]]:

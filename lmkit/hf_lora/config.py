@@ -12,7 +12,7 @@ GEMMA_TARGETS = r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_
 @dataclass(frozen=True)
 class TrainConfig:
     model: str
-    data: str                      # a directory with tokens.bin + meta.json, or a .jsonl of chat records
+    data: str                      # tokens.bin + meta.json, a masked-blocks set (mask.bin), or a .jsonl of chat records
     out_dir: str
     seq_len: int = 4096
     batch_size: int = 1            # blocks per rank per micro step

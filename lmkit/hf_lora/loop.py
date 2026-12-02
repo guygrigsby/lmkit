@@ -10,7 +10,7 @@ import torch
 from lmkit import distributed
 from lmkit.hf_lora import checkpoint, model as M
 from lmkit.hf_lora.config import TrainConfig
-from lmkit.hf_lora.data import Batches, ChatBlocks, TokenShards
+from lmkit.hf_lora.data import Batches, ChatBlocks, MaskedBlocks, TokenShards
 from lmkit.training import get_lr
 
 
@@ -21,7 +21,7 @@ class DescentError(RuntimeError):
 def make_source(cfg: TrainConfig, tok=None):
     p = Path(cfg.data)
     if p.is_dir():
-        return TokenShards(p, cfg.seq_len)
+        return MaskedBlocks(p, cfg.seq_len) if (p / "mask.bin").exists() else TokenShards(p, cfg.seq_len)
     if tok is None:
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(cfg.model)

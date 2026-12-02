@@ -105,3 +105,38 @@ def test_batches_are_pure_functions_of_the_step_and_ranks_partition_each_epoch()
     assert sorted(seen) == list(range(12))  # three steps x two ranks x two blocks = one epoch, no repeats
     again = [int(a.get(n)[0][0, 0]) for n in range(3, 6)]
     assert again != [int(a.get(n)[0][0, 0]) for n in range(3)]  # next epoch is reshuffled
+
+
+def masked_set(d, seq_len=4, fmt="masked-blocks-1"):
+    """A training set as 2xR9700/sft/build.py writes it: ids, a loss mask, and meta naming the block size."""
+    ids = np.array([[5, 6, 7, 8], [9, 10, 0, 0]], dtype=np.uint32)
+    mask = np.array([[0, 1, 1, 0], [0, 1, 0, 0]], dtype=np.uint8)
+    ids.tofile(d / "ids.bin"); mask.tofile(d / "mask.bin")
+    (d / "meta.json").write_text(json.dumps({"format": fmt, "seq_len": seq_len, "n_blocks": 2, "pad_id": 0}))
+    return d
+
+
+def test_masked_blocks_label_only_the_masked_tokens(tmp_path):
+    src = data.MaskedBlocks(masked_set(tmp_path), 4)
+    assert len(src) == 2
+    ids, lab = src.block(1)
+    assert ids.tolist() == [9, 10, 0, 0] and lab.tolist() == [data.IGNORE, 10, data.IGNORE, data.IGNORE]
+    assert ids.dtype == np.int64 and lab.dtype == np.int64
+    x, y = data.Batches(src, seed=0, batch_size=2).get(0)
+    assert x.shape == (2, 4) and (y != data.IGNORE).sum().item() == 3
+
+
+def test_masked_blocks_refuse_another_block_size_or_format(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(); b.mkdir()
+    with pytest.raises(ValueError, match="seq_len"):
+        data.MaskedBlocks(masked_set(a), 8)
+    with pytest.raises(ValueError, match="format"):
+        data.MaskedBlocks(masked_set(b, fmt="masked-blocks-9"), 4)
+
+
+def test_a_directory_with_a_mask_is_read_as_masked_blocks(tmp_path):
+    from lmkit.hf_lora.config import TrainConfig
+    from lmkit.hf_lora.loop import make_source
+    cfg = TrainConfig(model="m", data=str(masked_set(tmp_path)), out_dir=str(tmp_path / "out"), seq_len=4)
+    assert isinstance(make_source(cfg), data.MaskedBlocks)
