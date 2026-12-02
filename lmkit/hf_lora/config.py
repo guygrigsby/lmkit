@@ -7,6 +7,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 GEMMA_TARGETS = r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)"
+# Qwen3.5/3.6 MoE (model_type qwen3_5_moe): the projections of both attention kinds and the shared expert. Left out:
+# the Gated DeltaNet decay and write gates (in_proj_a, in_proj_b: 2048 to 32, where rank 32 is a full-rank update),
+# its conv, the shared expert's gate and the router (a bare parameter no pattern here reaches).
+QWEN35_MOE_TARGETS = (r"model\.(?:language_model\.)?layers\.\d+\.(?:self_attn\.(?:q_proj|k_proj|v_proj|o_proj)"
+                      r"|linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj)|mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj))")
+# Routed experts fused into one 3D parameter per projection (Qwen3 MoE, Gemma 4 MoE, gpt-oss): no nn.Linear to
+# target, so they are named as parameters. peft matches by suffix.
+EXPERT_PARAMS = ("experts.gate_up_proj", "experts.down_proj")
 
 
 @dataclass(frozen=True)
@@ -21,6 +29,9 @@ class TrainConfig:
     alpha: int | None = None       # default 2 * rank
     lora_dropout: float = 0.0
     target_modules: str | tuple[str, ...] = GEMMA_TARGETS
+    target_parameters: tuple[str, ...] = ()   # fused expert tensors to adapt, e.g. EXPERT_PARAMS
+    expert_rank: int = 8           # their own rank: peft sizes an expert adapter as rank * n_experts
+    expert_alpha: int | None = None  # default 2 * expert_rank
     lr: float = 1e-4
     min_lr: float = 0.0
     warmup_steps: int = 0
@@ -55,6 +66,13 @@ class TrainConfig:
             raise ValueError("check_steps must be between 0 and max_steps")
         if self.lr <= 0 or self.clip <= 0:
             raise ValueError("lr and clip must be positive")
+        if self.target_parameters:
+            if self.expert_rank <= 0:
+                raise ValueError("expert_rank must be positive")
+            if self.lora_dropout:
+                raise ValueError("peft's adapter on a parameter takes no dropout: lora_dropout must be 0 with target_parameters")
+            if self.compile:
+                raise ValueError("compile with target_parameters recompiles on every forward (peft): turn compile off")
 
     @property
     def lora_alpha(self) -> int:
@@ -67,6 +85,7 @@ class TrainConfig:
         unknown = set(raw) - {f.name for f in dataclasses.fields(cls)}
         if unknown:
             raise ValueError(f"unknown config keys: {sorted(unknown)}")
-        if isinstance(raw.get("target_modules"), list):
-            raw["target_modules"] = tuple(raw["target_modules"])
+        for key in ("target_modules", "target_parameters"):
+            if isinstance(raw.get(key), list):
+                raw[key] = tuple(raw[key])
         return cls(**raw)
