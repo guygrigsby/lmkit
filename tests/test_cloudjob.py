@@ -144,6 +144,57 @@ def test_pod_is_kept_when_the_outputs_did_not_upload(tmp_path, monkeypatch):
     assert calls == [] and len(held) == 1
 
 
+class FakeS3:
+    def __init__(self, fail=False):
+        self.fail, self.keys = fail, {}
+
+    def upload_file(self, path, bucket, key):
+        if self.fail:
+            raise ConnectionError("store down")
+        self.keys[(bucket, key)] = Path(path).read_text()
+
+
+def test_outputs_the_repo_refuses_go_to_the_fallback_store_and_the_job_keeps_its_exit_code(tmp_path):
+    """2026-12-02: a hub org at its storage limit refused every upload and four finished pods held for 90 minutes."""
+    s3 = FakeS3()
+    rc, api = run(tmp_path, 'mkdir "$LMKIT_OUT_DIR/sub" && echo m > "$LMKIT_OUT_DIR/sub/metrics.jsonl"; exit 3',
+                  api=FakeApi(fail_uploads=99), fallback=cloudjob.s3_store("s3://bkt/runs", s3))
+    assert rc == 3 and api.uploads == []
+    assert s3.keys[("bkt", "runs/job1/sub/metrics.jsonl")] == "m\n"
+    assert "exit 3" in s3.keys[("bkt", "runs/job1/status.txt")] and ("bkt", "runs/job1/job.log") in s3.keys
+
+
+def test_the_upload_failure_code_remains_when_the_fallback_store_fails_too(tmp_path):
+    rc, _ = run(tmp_path, "true", api=FakeApi(fail_uploads=99), fallback=cloudjob.s3_store("s3://bkt/runs", FakeS3(fail=True)))
+    assert rc == cloudjob.UPLOAD_FAILED
+
+
+def test_the_fallback_is_not_used_when_the_repo_takes_the_outputs(tmp_path):
+    s3 = FakeS3()
+    rc, api = run(tmp_path, "true", fallback=cloudjob.s3_store("s3://bkt/runs", s3))
+    assert rc == 0 and len(api.uploads) == 1 and s3.keys == {}
+
+
+def test_main_terminates_the_pod_when_the_fallback_store_holds_the_outputs(tmp_path, monkeypatch):
+    s3 = FakeS3()
+    monkeypatch.setattr(cloudjob, "_hub", lambda: FakeApi(fail_uploads=99))
+    monkeypatch.setattr(cloudjob, "_s3_client", lambda: s3)
+    monkeypatch.setattr(cloudjob.time, "sleep", lambda s: None)
+    calls = []
+    monkeypatch.setattr(cloudjob, "_hold", lambda why: pytest.fail("must not hold"))
+    monkeypatch.setattr(cloudjob, "_terminate_pod", lambda: calls.append(1) or True)
+    monkeypatch.setenv("LMKIT_JOB_NAME", "j"); monkeypatch.setenv("LMKIT_JOB_CMD", "true")
+    monkeypatch.setenv("LMKIT_OUT_REPO", "me/runs"); monkeypatch.setenv("LMKIT_OUT_DIR", str(tmp_path / "o"))
+    monkeypatch.setenv("LMKIT_OUT_FALLBACK", "s3://bkt/runs"); monkeypatch.setenv("RUNPOD_POD_ID", "pod123")
+    assert cloudjob.main() == 0 and calls == [1] and ("bkt", "runs/j/status.txt") in s3.keys
+
+
+def test_a_fallback_that_is_not_an_s3_target_with_a_bucket_is_refused(monkeypatch):
+    for bad in ("me/runs", "s3://", "r2://bkt/x"):
+        with pytest.raises(ValueError):
+            cloudjob.s3_store(bad, FakeS3())
+
+
 def test_pod_is_held_not_exited_when_termination_fails(tmp_path, monkeypatch):
     """Exiting would make the platform restart the container."""
     monkeypatch.setattr(cloudjob, "_hub", lambda: FakeApi())

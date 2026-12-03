@@ -6,7 +6,7 @@ FROM runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404
 LABEL org.opencontainers.image.source="https://github.com/guygrigsby/lmkit"
 
 RUN pip install --no-cache-dir --break-system-packages \
-      "transformers==5.23.0" "peft==0.22.0" "huggingface_hub[hf_xet]" \
+      "transformers==5.23.0" "peft==0.22.0" "huggingface_hub[hf_xet]" boto3 \
       "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post2/flash_attn-2.8.3.post2+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
 
 WORKDIR /opt/lmkit
